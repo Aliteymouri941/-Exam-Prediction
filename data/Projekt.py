@@ -1,155 +1,189 @@
-import streamlit as st
 import pandas as pd
-import numpy as np
-import matplotlib.pyplot as plt
-import pyodbc
+import streamlit as st
 
-# تنظیمات صفحه
-st.set_page_config(
-    page_title="شبیه‌ساز آزمون",
-    page_icon="📊",
-    layout="wide"
-)
+from prediction import LEVELS, predict_user
+
+st.set_page_config(page_title="پیش‌بینی قبولی آزمون", page_icon="📊", layout="wide")
+st.markdown("<style>.stApp, [data-testid='stSidebar'] {direction:rtl;text-align:right;}</style>",
+            unsafe_allow_html=True)
+st.title("پیش‌بینی قبولی آزمون بر اساس سابقه کاربران")
+st.write("انتخاب تصادفی کاربران واقعی و محاسبه احتمال قبولی از سابقه هر فرد در چهار سطح سختی")
 
 
-# اعمال استایل راست‌به‌چپ (RTL)
-st.markdown(
+def connect_database():
+    import pyodbc
+    config = st.secrets["database"]
+    driver = next((name for name in (
+        "ODBC Driver 18 for SQL Server", "ODBC Driver 17 for SQL Server"
+    ) if name in pyodbc.drivers()), None)
+    if driver is None:
+        raise RuntimeError("ODBC Driver 17 یا 18 نصب نیست.")
+
+    def quoted(value):
+        return "{" + str(value).replace("}", "}}") + "}"
+
+    return pyodbc.connect(
+        f"DRIVER={quoted(driver)};SERVER={quoted(config['server'])};"
+        f"DATABASE={quoted(config['name'])};UID={quoted(config['username'])};"
+        f"PWD={quoted(config['password'])};Encrypt=yes;TrustServerCertificate=yes;",
+        timeout=15,
+    )
+
+
+def fetch_sample(sample_size):
+    # Sample unique users first; never join answer options, which could multiply rows.
+    query = """
+    WITH SampledUsers AS (
+        SELECT TOP (?) userID
+        FROM dbo.ExamQuestionHistory
+        WHERE userID IS NOT NULL
+        GROUP BY userID
+        ORDER BY NEWID()
+    )
+    SELECT s.userID AS UserId, d.Difficultytext AS DifficultyName,
+           COUNT_BIG(h.ExamQuestionHistoryId) AS TotalQuestions,
+           SUM(CAST(CASE WHEN h.UserAnswer = 1 THEN 1 ELSE 0 END AS bigint)) AS Correct,
+           SUM(CAST(CASE WHEN h.UserAnswer = 0 THEN 1 ELSE 0 END AS bigint)) AS Wrong,
+           SUM(CAST(CASE WHEN h.UserAnswer IS NULL THEN 1 ELSE 0 END AS bigint)) AS Unanswered,
+           SUM(CAST(CASE WHEN h.UserAnswer IS NOT NULL AND h.UserAnswer NOT IN (0, 1)
+                        THEN 1 ELSE 0 END AS bigint)) AS Invalid
+    FROM SampledUsers AS s
+    INNER JOIN dbo.ExamQuestionHistory AS h ON h.userID = s.userID
+    LEFT JOIN dbo.MultipleQuestions AS q ON q.ID = h.QuestionId
+    LEFT JOIN dbo.Difficulty AS d ON d.DifficultyId = q.DifficultyId
+    GROUP BY s.userID, d.Difficultytext
+    ORDER BY s.userID
     """
-    <style>
-    body, .stApp {
-        direction: rtl;
-        text-align: right;
-    }
-    .stSelectbox, .stNumberInput, .stMarkdown, p, h1, h2, h3, h4 {
-        direction: rtl;
-        text-align: right;
-    }
-    </style>
-    """,
-    unsafe_allow_html=True
-)
-
-st.title("🎯 شبیه‌ساز هوشمند پیش‌بینی نمرات آزمون (متصل به پایگاه داده)")
-st.write("در این بخش داده‌ها به صورت مستقیم از دیتابیس خوانده شده و شبیه‌سازی انجام می‌شود.")
-
-# --- تابع اتصال به دیتابیس SQL Server ---
-@st.cache_data
-def get_difficulty_data_from_db():
+    conn = connect_database()
     try:
-        # تنظیمات کانکشن استرینگ (نام سرور و دیتابیس خودت رو اینجا وارد کن)
-        # اگر از Windows Authentication استفاده می‌کنی:
-        connection_string = (
-            "DRIVER={ODBC Driver 17 for SQL Server};"
-            "SERVER=localhost\\SQLEXPRESS;"  # نام سرور یا لوکال هاست شما
-            "DATABASE=YourDatabaseName;"     # نام دیتابیس شما
-            "Trusted_connection=yes;"
+        conn.timeout = 60
+        cursor = conn.cursor()
+        cursor.execute(query, int(sample_size))
+        return pd.DataFrame.from_records(
+            [tuple(row) for row in cursor.fetchall()],
+            columns=[column[0] for column in cursor.description],
         )
-        
-        conn = pyodbc.connect(connection_string)
-        query = "SELECT DifficultyId, DifficultyName, CorrectPercent FROM YourTableName" # کوئری جدول شما
-        df_db = pd.read_sql(query, conn)
+    finally:
         conn.close()
-        return df_db
-    except Exception as e:
-        # حالت فال‌بک (اگر ارتباط برقرار نشد یا در حال تست بودی، از مقادیر پیش‌فرض استفاده می‌کنه)
-        data_fallback = {
-            'DifficultyId': [1, 2, 3, 4],
-            'DifficultyName': ['خیلی سخت', 'سخت', 'متوسط', 'آسان'],
-            'CorrectPercent': [57.08, 62.24, 62.28, 60.87]
-        }
-        return pd.DataFrame(data_fallback)
 
-# بارگذاری داده‌های سختی
-df_difficulties = get_difficulty_data_from_db()
 
-# --- سایدبار برای تنظیمات ورودی کاربر ---
-st.sidebar.header("⚙️ تنظیمات شبیه‌سازی")
+def normalize_level(value):
+    if value is None:
+        return None
+    return " ".join(str(value).replace("ي", "ی").replace("ك", "ک")
+                    .replace("\u200c", " ").split())
 
-# ۱. اینپوت تعداد کل کاربران
-total_users = st.sidebar.number_input("تعداد کل کاربران (UserIDs):", min_value=100, max_value=100000, value=5000, step=500)
 
-st.sidebar.subheader("تعداد سوالات بر اساس سطح سختی:")
-# ۲. اینپوت تعداد سوال برای هر سطح
-q_very_hard = st.sidebar.number_input("سوالات 'خیلی سخت':", min_value=0, max_value=100, value=10)
-q_hard = st.sidebar.number_input("سوالات 'سخت':", min_value=0, max_value=100, value=15)
-q_medium = st.sidebar.number_input("سوالات 'متوسط':", min_value=0, max_value=100, value=15)
-q_easy = st.sidebar.number_input("سوالات 'آسان':", min_value=0, max_value=100, value=10)
+def calculate_results(history, counts, threshold):
+    history = history.copy()
+    history["DifficultyName"] = history["DifficultyName"].map(normalize_level)
+    excluded = int(history.loc[~history["DifficultyName"].isin(LEVELS), "TotalQuestions"].sum())
+    rows, details = [], []
+    distribution = None
+    groups = history.groupby("UserId", sort=True)
+    progress = st.progress(0, text="محاسبه احتمال قبولی...")
+    try:
+        for index, (user_id, records) in enumerate(groups):
+            rates = []
+            row = {"شناسه کاربر": int(user_id)}
+            for level in LEVELS:
+                level_rows = records[records["DifficultyName"] == level]
+                total = int(level_rows["TotalQuestions"].sum())
+                correct = int(level_rows["Correct"].sum())
+                rate = correct / total if total else 0.0
+                rates.append(rate)
+                row[f"سابقه {level}"] = total
+                row[f"موفقیت {level} (%)"] = rate * 100
+                details.append({
+                    "شناسه کاربر": int(user_id), "سطح": level, "کل": total,
+                    "صحیح": correct, "غلط": int(level_rows["Wrong"].sum()),
+                    "نزده": int(level_rows["Unanswered"].sum()), "موفقیت (%)": rate * 100,
+                })
+            prediction = predict_user(rates, counts, threshold)
+            row["نمره مورد انتظار (%)"] = prediction["expected_score"]
+            row["احتمال قبولی (%)"] = prediction["pass_probability"] * 100
+            row["سطح‌های موردنیاز بدون سابقه"] = sum(
+                count > 0 and row[f"سابقه {level}"] == 0
+                for level, count in zip(LEVELS, counts)
+            )
+            rows.append(row)
+            if distribution is None:
+                distribution = prediction["distribution"].copy()
+            else:
+                distribution += prediction["distribution"]
+            if index % 50 == 0:
+                progress.progress((index + 1) / len(groups))
+    finally:
+        progress.empty()
+    return {
+        "users": pd.DataFrame(rows), "history": pd.DataFrame(details),
+        "distribution": distribution, "counts": counts, "threshold": threshold,
+        "excluded": excluded, "minimum_correct": prediction["minimum_correct"],
+    }
 
-total_questions = q_very_hard + q_hard + q_medium + q_easy
-passing_score = st.sidebar.slider("نمره حد نصاب قبولی (از ۱۰۰):", min_value=0, max_value=100, value=50)
 
-# دکمه اجرای شبیه‌سازی
-if st.sidebar.button("🚀 اجرای شبیه‌سازی و پیش‌بینی"):
-    if total_questions == 0:
-        st.error("لطفاً حداقل تعداد سوالات را بیشتر از صفر وارد کنید!")
+st.sidebar.header("تنظیمات آزمون")
+with st.sidebar.form("prediction_settings"):
+    sample_size = st.number_input("تعداد کاربران نمونه", 1, 100000, 500, step=1)
+    counts = [int(st.number_input(f"تعداد سؤال {level}", 0, 100, default))
+              for level, default in zip(LEVELS, (10, 15, 15, 10))]
+    threshold = st.slider("حدنصاب قبولی (درصد)", 0, 100, 50)
+    submitted = st.form_submit_button("انتخاب نمونه جدید و پیش‌بینی")
+
+st.caption("بارم برابر؛ بدون نمره منفی. غلط و نزده در مخرج هستند؛ سطح بدون سابقه احتمال صفر دارد.")
+if submitted:
+    st.session_state.pop("prediction_result", None)
+    if not sum(counts):
+        st.error("حداقل یک سؤال انتخاب کنید.")
     else:
-        with st.spinner("در حال خواندن آمار از دیتابیس و شبیه‌سازی..."):
-            
-            # استخراج درصد موفقیت از داده‌های دیتابیس
-            success_rates = {}
-            for index, row in df_difficulties.iterrows():
-                success_rates[row['DifficultyName']] = row['CorrectPercent'] / 100.0
-            
-            # مقادیر پیش‌فرض امن اگر نام سطح متفاوت بود
-            vh_rate = success_rates.get('خیلی سخت', 0.57)
-            h_rate = success_rates.get('سخت', 0.62)
-            m_rate = success_rates.get('متوسط', 0.62)
-            e_rate = success_rates.get('آسان', 0.60)
+        try:
+            with st.spinner("در حال انتخاب کاربران و خواندن سابقه از SQL Server..."):
+                history = fetch_sample(sample_size)
+        except Exception:
+            st.error("خواندن سابقه ناموفق بود. اتصال شبکه، تنظیمات .streamlit/secrets.toml، نصب ODBC و دسترسی خواندن جدول‌ها را بررسی کنید.")
+        else:
+            if history.empty:
+                st.warning("هیچ کاربری دارای سابقه پیدا نشد.")
+            elif history["Invalid"].sum():
+                st.error("UserAnswer در سابقه منتخب مقداری غیر از ۰، ۱ یا NULL دارد؛ ابتدا داده‌ها را بررسی کنید.")
+            else:
+                result = calculate_results(history, counts, threshold)
+                result["requested"] = sample_size
+                st.session_state["prediction_result"] = result
 
-            # شبیه‌سازی کاربران
-            user_ids = [f"User_{i+1}" for i in range(total_users)]
-            
-            np.random.seed(42)
-            user_abilities = np.random.normal(loc=1.0, scale=0.2, size=total_users)
-            user_abilities = np.clip(user_abilities, 0.5, 1.5)
-            
-            scores = []
-            for ability in user_abilities:
-                correct_vh = np.random.binomial(q_very_hard, min(1.0, vh_rate * ability))
-                correct_h = np.random.binomial(q_hard, min(1.0, h_rate * ability))
-                correct_m = np.random.binomial(q_medium, min(1.0, m_rate * ability))
-                correct_e = np.random.binomial(q_easy, min(1.0, e_rate * ability))
-                
-                total_correct = correct_vh + correct_h + correct_m + correct_e
-                score_percentage = (total_correct / total_questions) * 100
-                scores.append(score_percentage)
-            
-            df_results = pd.DataFrame({
-                'UserId': user_ids,
-                'Score': scores
-            })
-            
-            passed_count = sum(1 for s in scores if s >= passing_score)
-            pass_percentage = (passed_count / total_users) * 100
-            
-            # --- نمایش نتایج ---
-            st.success("شبیه‌سازی با موفقیت انجام شد! 🎉")
-            
-            col1, col2, col3 = st.columns(3)
-            col1.metric("تعداد کل شرکت‌کنندگان", f"{total_users:,}")
-            col2.metric("میانگین نمره کل", f"{np.mean(scores):.2f}%")
-            col3.metric("درصد قبولی نهایی", f"{pass_percentage:.2f}%", f"{passed_count} نفر قبول")
-            
-            st.subheader("📋 نمونه نتایج پیش‌بینی‌شده برای کاربران:")
-            st.dataframe(df_results.head(10))
-            
-            # --- رسم نمودار توزیع نمرات ---
-            st.subheader("📈 نمودار توزیع نمرات کاربران")
-            fig, ax = plt.subplots(figsize=(10, 5))
-            n, bins, patches = ax.hist(scores, bins=20, color='#4CAF50', edgecolor='black', alpha=0.8)
-            
-            for i in range(len(patches)):
-                if bins[i] >= passing_score:
-                    patches[i].set_facecolor('#2196F3')
-            
-            ax.axvline(passing_score, color='red', linestyle='--', linewidth=2, label=f'مرز قبولی ({passing_score}%)')
-            ax.set_title("توزیع فراوانی نمرات پیش‌بینی‌شده کاربران")
-            ax.set_xlabel("نمره (درصد)")
-            ax.set_ylabel("تعداد کاربران")
-            ax.legend()
-            ax.grid(True, linestyle=':', alpha=0.6)
-            
-            st.pyplot(fig)
-
+result = st.session_state.get("prediction_result")
+if result is None:
+    st.info("تنظیمات را وارد کنید و دکمه پیش‌بینی را بزنید.")
 else:
-    st.info("👈 لطفاً از منوی سمت راست پارامترها را تنظیم کرده و روی دکمه‌ی **«اجرای شبیه‌سازی و پیش‌بینی»** کلیک کنید.")
+    users = result["users"]
+    n = len(users)
+    if n < result["requested"]:
+        st.warning(f"فقط {n:,} کاربر دارای سابقه وجود داشت؛ همه انتخاب شدند.")
+    if result["excluded"]:
+        st.warning(f"{result['excluded']:,} رکورد با سؤال نامشخص یا سطح ناشناخته از محاسبه سابقه کنار گذاشته شد.")
+    missing = int((users["سطح‌های موردنیاز بدون سابقه"] > 0).sum())
+    if missing:
+        st.warning(f"{missing:,} کاربر در حداقل یک سطح موردنیاز سابقه ندارند؛ احتمال آن سطح صفر لحاظ شد.")
+    expected_passed = users["احتمال قبولی (%)"].sum() / 100
+    cols = st.columns(4)
+    cols[0].metric("کاربران منتخب", f"{n:,}")
+    cols[1].metric("میانگین نمره مورد انتظار", f"{users['نمره مورد انتظار (%)'].mean():.2f}%")
+    cols[2].metric("نرخ قبولی مورد انتظار", f"{expected_passed / n * 100:.2f}%")
+    cols[3].metric("تعداد مورد انتظار قبول‌شده‌ها", f"{expected_passed:,.2f} نفر")
+    composition = "، ".join(f"{count} {level}" for level, count in zip(LEVELS, result["counts"]))
+    st.write(f"آزمون: {composition}؛ حدنصاب {result['threshold']}٪؛ حداقل {result['minimum_correct']} پاسخ صحیح.")
+    st.caption("نتایج مربوط به آخرین اجرا هستند. هر بار زدن دکمه پیش‌بینی، نمونه تصادفی تازه‌ای انتخاب می‌کند.")
+    st.subheader("پیش‌بینی هر کاربر")
+    st.dataframe(users.round(2), hide_index=True, width="stretch")
+    st.download_button("دانلود نتایج CSV", users.to_csv(index=False).encode("utf-8-sig"),
+                       "exam_predictions.csv", "text/csv")
+    with st.expander("جزئیات صحیح، غلط و نزده"):
+        st.dataframe(result["history"].round(2), hide_index=True, width="stretch")
+    st.subheader("توزیع پیش‌بینی‌شده نمرات")
+    total = sum(result["counts"])
+    chart = pd.DataFrame({
+        "نمره (%)": [100 * k / total for k in range(total + 1)],
+        "تعداد مورد انتظار کاربران": result["distribution"],
+    })
+    st.bar_chart(chart, x="نمره (%)", y="تعداد مورد انتظار کاربران")
+    st.caption("فرض مدل: استقلال پاسخ سؤال‌ها و معتبر بودن عملکرد گذشته برای آزمون جدید. تعداد مورد انتظار قبول‌شده‌ها، تعداد قطعی نیست.")
