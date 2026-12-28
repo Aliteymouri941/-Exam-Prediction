@@ -1,11 +1,71 @@
+import altair as alt
 import pandas as pd
 import streamlit as st
+from html import escape
+from base64 import b64encode
+from pathlib import Path
 
 from prediction import LEVELS, predict_user
 
 st.set_page_config(page_title="پیش‌بینی قبولی آزمون", page_icon="📊", layout="wide")
-st.markdown("<style>.stApp, [data-testid='stSidebar'] {direction:rtl;text-align:right;}</style>",
-            unsafe_allow_html=True)
+font_path = Path(__file__).resolve().parents[1] / "assets" / "fonts" / "Vazirmatn.woff2"
+font_data = b64encode(font_path.read_bytes()).decode("ascii")
+st.markdown("""
+<style>
+@font-face {
+    font-family: "Vazirmatn";
+    src: url("data:font/woff2;base64,__FONT_DATA__") format("woff2");
+    font-weight: 100 900;
+    font-style: normal;
+    font-display: swap;
+}
+.stApp :is(p, h1, h2, h3, h4, h5, h6, button, input, textarea, select, label, li, th, td),
+[data-testid="stMetricValue"], [data-testid="stMetricLabel"] {
+    font-family: "Vazirmatn", "B Nazanin", Tahoma, sans-serif !important;
+}
+.stApp, [data-testid="stSidebar"] {
+    direction: rtl;
+    text-align: right;
+    font-family: "Vazirmatn", "B Nazanin", Tahoma, sans-serif;
+}
+[data-testid="stMarkdownContainer"], [data-testid="stHeading"] {
+    direction: rtl;
+    text-align: right;
+    width: 100%;
+}
+[data-testid="stMarkdownContainer"] p,
+[data-testid="stMarkdownContainer"] h1,
+[data-testid="stMarkdownContainer"] h2,
+[data-testid="stMarkdownContainer"] h3 {
+    text-align: right;
+    font-family: "Vazirmatn", "B Nazanin", Tahoma, sans-serif;
+}
+[data-testid="stVegaLiteChart"] {
+    direction: ltr;
+    unicode-bidi: isolate;
+}
+.chart-legend {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    gap: 0.6rem 1.2rem;
+    direction: rtl;
+    font: 0.85rem/1.9 "Vazirmatn", "B Nazanin", Tahoma, sans-serif;
+    margin-bottom: 0.75rem;
+}
+.chart-legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+}
+.chart-legend-dot {
+    width: 0.75rem;
+    height: 0.75rem;
+    flex-shrink: 0;
+    border-radius: 50%;
+}
+</style>
+""".replace("__FONT_DATA__", font_data), unsafe_allow_html=True)
 st.title("پیش‌بینی قبولی آزمون بر اساس سابقه کاربران")
 st.write("انتخاب تصادفی کاربران واقعی و محاسبه احتمال قبولی از سابقه هر فرد در چهار سطح سختی")
 
@@ -72,6 +132,34 @@ def normalize_level(value):
         return None
     return " ".join(str(value).replace("ي", "ی").replace("ك", "ک")
                     .replace("\u200c", " ").split())
+
+
+def donut_chart(labels, values, center, color, unit):
+    data = pd.DataFrame({"بخش": labels, "مقدار": values, "واحد": [unit, unit]})
+    ring = alt.Chart(data).mark_arc(innerRadius=70, outerRadius=100).encode(
+        theta=alt.Theta("مقدار:Q", stack=True),
+        color=alt.Color(
+            "بخش:N", scale=alt.Scale(domain=labels, range=[color, "#cbd5e1"]),
+            legend=None,
+        ),
+        order=alt.Order("بخش:N", sort="ascending"),
+        tooltip=[alt.Tooltip("بخش:N"), alt.Tooltip("مقدار:Q", format=".2f"),
+                 alt.Tooltip("واحد:N")],
+    )
+    text = alt.Chart(pd.DataFrame({"label": [center]})).mark_text(
+        fontSize=24, fontWeight="bold", font="Vazirmatn", dir="ltr", color=color,
+    ).encode(text="label:N")
+    return (ring + text).properties(height=260).configure(font="Vazirmatn").configure_view(stroke=None)
+
+
+def chart_legend(labels, color):
+    # Native HTML preserves Persian shaping and bidi layout outside Vega's canvas.
+    items = "".join(
+        f'<span class="chart-legend-item"><span class="chart-legend-dot" '
+        f'style="background:{escape(shade)}"></span><span>{escape(label)}</span></span>'
+        for label, shade in zip(labels, (color, "#cbd5e1"))
+    )
+    st.markdown(f'<div class="chart-legend" dir="rtl">{items}</div>', unsafe_allow_html=True)
 
 
 def calculate_results(history, counts, threshold):
@@ -173,6 +261,34 @@ else:
     composition = "، ".join(f"{count} {level}" for level, count in zip(LEVELS, result["counts"]))
     st.write(f"آزمون: {composition}؛ حدنصاب {result['threshold']}٪؛ حداقل {result['minimum_correct']} پاسخ صحیح.")
     st.caption("نتایج مربوط به آخرین اجرا هستند. هر بار زدن دکمه پیش‌بینی، نمونه تصادفی تازه‌ای انتخاب می‌کند.")
+    st.subheader("خلاصه تصویری پیش‌بینی")
+    mean_score = float(users["نمره مورد انتظار (%)"].mean())
+    pass_rate = expected_passed / n * 100
+    chart_columns = st.columns(3)
+    with chart_columns[0]:
+        st.markdown("**میانگین نمره مورد انتظار**")
+        st.altair_chart(donut_chart(
+            ["میانگین نمره", "فاصله تا نمره ۱۰۰"], [mean_score, 100 - mean_score],
+            f"{mean_score:.2f}%", "#2563eb", "درصد",
+        ), width="stretch")
+        chart_legend(["میانگین نمره", "فاصله تا نمره ۱۰۰"], "#2563eb")
+        st.caption("میانگین نمره کاربران از ۱۰۰؛ بیانگر نرخ قبولی نیست.")
+    with chart_columns[1]:
+        st.markdown("**نرخ قبولی مورد انتظار**")
+        st.altair_chart(donut_chart(
+            ["قبولی مورد انتظار", "مردودی مورد انتظار"], [pass_rate, 100 - pass_rate],
+            f"{pass_rate:.2f}%", "#059669", "درصد",
+        ), width="stretch")
+        chart_legend(["قبولی مورد انتظار", "مردودی مورد انتظار"], "#059669")
+        st.caption("سهم مورد انتظار قبولی و مردودی از کل کاربران منتخب.")
+    with chart_columns[2]:
+        st.markdown("**تعداد مورد انتظار قبول‌شده‌ها**")
+        st.altair_chart(donut_chart(
+            ["قبول‌شده‌ها", "مردودشده‌ها"], [expected_passed, n - expected_passed],
+            f"{expected_passed:,.2f}", "#7c3aed", "نفر",
+        ), width="stretch")
+        chart_legend(["قبول‌شده‌ها", "مردودشده‌ها"], "#7c3aed")
+        st.caption(f"{expected_passed:,.2f} نفر از {n:,} نفر؛ تعداد مورد انتظار و غیرقطعی.")
     st.subheader("پیش‌بینی هر کاربر")
     st.dataframe(users.round(2), hide_index=True, width="stretch")
     st.download_button("دانلود نتایج CSV", users.to_csv(index=False).encode("utf-8-sig"),
@@ -182,8 +298,8 @@ else:
     st.subheader("توزیع پیش‌بینی‌شده نمرات")
     total = sum(result["counts"])
     chart = pd.DataFrame({
-        "نمره (%)": [100 * k / total for k in range(total + 1)],
+        "نمره از ۱۰۰": [100 * k / total for k in range(total + 1)],
         "تعداد مورد انتظار کاربران": result["distribution"],
     })
-    st.bar_chart(chart, x="نمره (%)", y="تعداد مورد انتظار کاربران")
+    st.bar_chart(chart, x="نمره از ۱۰۰", y="تعداد مورد انتظار کاربران")
     st.caption("فرض مدل: استقلال پاسخ سؤال‌ها و معتبر بودن عملکرد گذشته برای آزمون جدید. تعداد مورد انتظار قبول‌شده‌ها، تعداد قطعی نیست.")
